@@ -2,7 +2,7 @@
 # frozen_string_literal: true
 #
 # polygon-health.rb — comprehensive sync/health report for the Polygon PoS node:
-#   * Bor / Erigon  (execution client)  — JSON-RPC on 127.0.0.1:8645
+#   * Bor           (execution client)  — JSON-RPC on 127.0.0.1:8645
 #   * Heimdall v2   (consensus client)  — CometBFT RPC on 127.0.0.1:26657
 #
 # Stdlib only (no gems). Run it as your normal user:
@@ -76,6 +76,15 @@ module PolygonHealth
   # report line can read "no usable peers x42 (latest: …)".
   LogHit = Data.define(:label, :status, :count, :sample)
 
+  # A client's sync verdict, kept apart from its overall health so the summary
+  # can say "SYNCED" even while unrelated warnings (log noise, disk) are raised.
+  SyncState = Data.define(:label, :status) do
+    def self.synced          = new(label: 'SYNCED', status: Status::OK)
+    def self.syncing(detail) = new(label: "SYNCING (#{detail})", status: Status::WARN)
+    def self.stalled(detail) = new(label: "STALLED (#{detail})", status: Status::CRIT)
+    def self.unknown         = new(label: 'UNKNOWN', status: Status::CRIT)
+  end
+
   # On-disk footprint for one datadir. `bytes` is nil when `du` was denied
   # (datadirs are mode 750, so it needs root); the filesystem figures from
   # `df` are always available and give fill% as context.
@@ -88,14 +97,15 @@ module PolygonHealth
   end
 
   Config = Data.define(:bor_rpc, :heimdall_rpc, :bor_unit, :heimdall_unit,
-                       :bor_datadir, :heimdall_datadir) do
+                       :bor_datadir, :bor_ancient, :heimdall_datadir) do
     def self.from_env
       new(
         bor_rpc:          ENV.fetch('BOR_RPC',       'http://127.0.0.1:8645'),
         heimdall_rpc:     ENV.fetch('HEIMDALL_RPC',  'http://127.0.0.1:26657'),
-        bor_unit:         ENV.fetch('BOR_UNIT',      'polygon-erigon'),
+        bor_unit:         ENV.fetch('BOR_UNIT',      'polygon-bor'),
         heimdall_unit:    ENV.fetch('HEIMDALL_UNIT', 'polygon-heimdall'),
-        bor_datadir:      ENV.fetch('BOR_DATADIR',      '/media/wd/polygon/erigon'),
+        bor_datadir:      ENV.fetch('BOR_DATADIR',      '/var/lib/bor/data'),           # hot state (root disk)
+        bor_ancient:      ENV.fetch('BOR_ANCIENT',      '/media/wd/polygon/bor-ancient'), # freezer
         heimdall_datadir: ENV.fetch('HEIMDALL_DATADIR', '/media/wd/polygon/heimdall')
       )
     end
@@ -106,11 +116,14 @@ module PolygonHealth
   # =========================================================================
   class Section
     attr_reader :title, :metrics
+    attr_writer :sync
 
     def initialize(title)
       @title = title
       @metrics = []
     end
+
+    def sync = @sync || SyncState.unknown
 
     def add(label, value, **opts)
       @metrics << Metric.build(label, value, **opts)
@@ -163,10 +176,10 @@ module PolygonHealth
 
   class Renderer
     COLOR  = { info: nil, ok: :green, warn: :yellow, crit: :red }.freeze
-    BADGE  = { ok: ' HEALTHY ', warn: ' SYNCING/WARN ', crit: ' CRITICAL ' }.freeze
+    BADGE  = { ok: ' HEALTHY ', warn: ' WARN ', crit: ' CRITICAL ' }.freeze
     VERDICT = {
       ok:   'All systems healthy and synced.',
-      warn: 'Operational, but still syncing / minor warnings — see ★ lines above.',
+      warn: 'Operational, but syncing or minor warnings — see ★ lines above.',
       crit: 'Critical issue — service down, no peers, or disk ≥80% full. See ★ lines above.'
     }.freeze
     LABEL_WIDTH = 20
@@ -215,8 +228,9 @@ module PolygonHealth
       puts
       puts rule('SUMMARY')
       report.sections.each do |section|
-        name = section.title.split('—').first.strip.ljust(24)
-        puts "  #{name}: #{badge(section.status)}"
+        name = section.title.split('—').first.strip.ljust(14)
+        sync = @theme.paint(section.sync.label.ljust(28), color(section.sync.status), :bold)
+        puts "  #{name}: sync #{sync} health #{badge(section.status)}"
       end
       puts
       puts "  Overall: #{@theme.paint(VERDICT.fetch(report.overall.name, '?'), color(report.overall), :bold)}"
@@ -474,7 +488,7 @@ module PolygonHealth
       add_service_state
       catch(:unreachable) { collect }
       add_log_health   # journal analysis — runs even when RPC is unreachable
-      add_disk_usage
+      datadirs.each { add_disk_usage(_1) }
       @section
     end
 
@@ -484,7 +498,7 @@ module PolygonHealth
     def title        = raise(NotImplementedError)
     def service_unit = raise(NotImplementedError)
     def collect      = raise(NotImplementedError)
-    def datadir      = raise(NotImplementedError)
+    def datadirs     = raise(NotImplementedError) # one disk-usage line each
 
     # --- log-scan hooks (safe defaults; a client overrides only what differs) --
     def log_signatures       = []                # curated LogSignature catalogue
@@ -509,7 +523,7 @@ module PolygonHealth
 
     # Absolute footprint (red when over 80% of the disk) plus filesystem fill%
     # as context (also red over 80%). Metric status is the worse of the two.
-    def add_disk_usage
+    def add_disk_usage(datadir)
       u = @disk.usage(datadir)
       share = u.share_pct
       size  = Disk.humanize(u.bytes)
@@ -583,17 +597,19 @@ module PolygonHealth
   class BorCheck < HealthCheck
     CHAIN_ID   = 137
     MIN_PEERS  = 5
-    FRESH_HEAD = 60 # seconds
+    FRESH_HEAD = 60  # seconds
+    STALE_HEAD = 600 # seconds; an older head means block import has stopped
 
     private
 
-    def title = "BOR / ERIGON  —  execution client  (#{@config.bor_rpc})"
+    def title = "BOR  —  execution client  (#{@config.bor_rpc})"
     def service_unit = @config.bor_unit
-    def datadir = @config.bor_datadir
+    def datadirs = [@config.bor_datadir, @config.bor_ancient]
 
     STALL_TICKS = 5 # consecutive OtterSync ticks at 0 B/s ⇒ download is stuck
 
-    def error_pattern = /\[EROR\]/
+    # Bor (geth) logs "ERROR[10-28|17:32:48.644] …"; erigon logs "[EROR]".
+    def error_pattern = /\b(ERROR|CRIT)\s*\[|\[EROR\]/
     def error_warn_threshold = 2
 
     # High-signal erigon failure signatures. The unresolved-host one is the
@@ -608,7 +624,10 @@ module PolygonHealth
         LogSignature.new('panic / fatal',
                          /panic:|runtime error:|fatal error:/i, Status::CRIT),
         LogSignature.new('disk full',
-                         /no space left on device|ENOSPC/i, Status::CRIT)
+                         /no space left on device|ENOSPC/i, Status::CRIT),
+        # Bor halts block import while Heimdall is behind (the Lugano stall).
+        LogSignature.new('waiting for Heimdall',
+                         /Heimdall isn.?t synced|heimdall.*(not synced|unreachable)/i, Status::WARN)
       ]
     end
 
@@ -670,6 +689,7 @@ module PolygonHealth
     end
 
     def report_snapshot(snap, block)
+      @section.sync = SyncState.syncing("snapshot download #{snap.pct}%")
       add('sync phase', 'SNAPSHOT DOWNLOAD (OtterSync)', status: Status::WARN, important: true)
       add('  snapshot files', "#{snap.done}/#{snap.total}", note: "#{snap.pct}%")
       add('  snapshot data', snap.data.to_s,
@@ -681,7 +701,8 @@ module PolygonHealth
       current = Format.hex_i(sync['currentBlock'] || sync['current_block'] || block)
       target  = Format.hex_i(sync['highestBlock'] || sync['highest_block'] || 0)
       behind  = target > current ? target - current : nil
-      add('sync phase', 'STAGED SYNC', status: Status::WARN, important: true)
+      @section.sync = SyncState.syncing(behind ? "#{behind} blocks behind" : 'catching up')
+      add('sync phase', 'SYNCING', status: Status::WARN, important: true)
       add('current / target', "#{current} / #{target.positive? ? target : '?'}",
           note: behind && "#{behind} blocks behind")
       stage = active_stage(sync['stages'], current)
@@ -690,12 +711,16 @@ module PolygonHealth
 
     def report_head(block)
       age = head_age(block)
-      phase =
-        if block.zero?                  then ['INITIALIZING (block 0, no sync object)', Status::WARN]
-        elsif age && age <= FRESH_HEAD  then ['SYNCED', Status::OK]
-        else                                 ['head is stale', Status::WARN]
+      # eth_syncing=false only means "not downloading"; a node waiting on
+      # Heimdall says the same, so the head's age is the real test.
+      @section.sync =
+        if block.zero?                  then SyncState.syncing('initializing, block 0')
+        elsif age && age <= FRESH_HEAD  then SyncState.synced
+        elsif age && age <= STALE_HEAD  then SyncState.syncing("head #{Format.duration(age)} old")
+        elsif age                       then SyncState.stalled("head #{Format.duration(age)} old")
+        else                                 SyncState.unknown
         end
-      add('sync phase', phase[0], status: phase[1], important: true)
+      add('sync phase', @section.sync.label, status: @section.sync.status, important: true)
       add('current block', block,
           status: block.positive? ? Status::OK : Status::WARN, important: true,
           note: age && "head age #{Format.duration(age)}")
@@ -746,13 +771,17 @@ module PolygonHealth
 
     def title = "HEIMDALL v2  —  consensus client  (#{@config.heimdall_rpc})"
     def service_unit = @config.heimdall_unit
-    def datadir = @config.heimdall_datadir
+    def datadirs = [@config.heimdall_datadir]
 
-    # Heimdall logs JSON; error/fatal ride in the "level" field. CometBFT peer
-    # churn ("Stopping peer for error") is routine, so it's excluded from the
-    # tally — a genuine error burst still trips the threshold.
+    # Heimdall logs JSON; error/fatal ride in the "level" field. Routine noise is
+    # excluded from the tally — a genuine error burst still trips the threshold:
+    #   * CometBFT peer churn ("Stopping peer for error": EOF, oversized message)
+    #   * late/duplicate consensus votes ("error adding vote")
+    #   * "Failed to set … retain height: invalid height value" on every block
+    #     while min-retain-blocks points below the pruned snapshot's first block
     def error_pattern = /"level":"(error|fatal)"/
-    def benign_pattern = /Stopping peer for error|event already processed/
+    def benign_pattern = Regexp.union('Stopping peer for error', 'event already processed',
+                                      'error adding vote', /invalid height value.*retain height/)
     def error_warn_threshold = 3
 
     def log_signatures
@@ -779,8 +808,18 @@ module PolygonHealth
 
     def add_sync(sync)
       catching = sync['catching_up']
-      add('catching_up', catching, status: catching ? Status::WARN : Status::OK, important: true)
       age = block_age(sync['latest_block_time'])
+      # catching_up=false alone isn't enough: a node that has lost its peers
+      # stops catching up yet falls behind, which only the block age reveals.
+      @section.sync =
+        if catching                     then SyncState.syncing('catching_up')
+        elsif age.nil?                  then SyncState.unknown
+        elsif age <= FRESH_BLOCK        then SyncState.synced
+        elsif age <= STALE_BLOCK        then SyncState.syncing("block #{Format.duration(age)} old")
+        else                                 SyncState.stalled("block #{Format.duration(age)} old")
+        end
+      add('sync phase', @section.sync.label, status: @section.sync.status, important: true)
+      add('catching_up', catching, status: catching ? Status::WARN : Status::OK)
       add('latest height', sync['latest_block_height'],
           status: block_age_status(age), important: true,
           note: age && "block age #{Format.duration(age)}")
