@@ -346,16 +346,35 @@ module EthHealth
       number  = Format.hex_i(head['number'])
       age     = Time.now.to_i - Format.hex_i(head['timestamp'])
       lag     = reference_lag(number)
+      # After a restart Caplin replays the missed beacon blocks before the
+      # execution head moves, and eth_syncing says false throughout — so an old
+      # head is only a stall if the consensus layer isn't catching up either.
+      @catching_up = syncing || caplin_syncing?
 
-      add('eth_syncing', syncing ? 'true (staged sync in progress)' : 'false',
-          status: syncing ? Status::WARN : Status::OK)
+      add('eth_syncing', eth_syncing_label(syncing),
+          status: @catching_up ? Status::WARN : Status::OK)
       add_stages(syncing) if syncing.is_a?(Hash)
       add('head block', Format.num(number), important: true, note: head['hash'])
-      add('head age', Format.duration(age), status: age_status(age), important: true)
+      add('head age', Format.duration(age), status: catching_up_cap(age_status(age)), important: true)
       add_lag(lag) unless lag.nil?
 
       @section.sync = verdict(syncing, age, lag)
     end
+
+    def eth_syncing_label(syncing)
+      return 'true (staged sync in progress)' if syncing
+      @catching_up ? 'false (waiting for Caplin to catch up)' : 'false'
+    end
+
+    # Best effort: an unreachable Beacon API must not hide a real stall.
+    def caplin_syncing?
+      @http.get_json("#{@config.beacon_api}/eth/v1/node/syncing").dig('data', 'is_syncing') == true
+    rescue StandardError
+      false
+    end
+
+    # Being behind is expected while catching up: WARN, not CRIT.
+    def catching_up_cap(status) = @catching_up ? [status, Status::WARN].min : status
 
     # eth_syncing in Erigon returns per-stage progress while catching up.
     def add_stages(syncing)
@@ -370,7 +389,7 @@ module EthHealth
 
     def add_lag(lag)
       value  = lag.is_a?(Integer) ? "#{lag} block#{'s' unless lag.abs == 1} behind" : lag
-      status = lag.is_a?(Integer) ? lag_status(lag) : Status::INFO
+      status = lag.is_a?(Integer) ? catching_up_cap(lag_status(lag)) : Status::INFO
       add('vs reference', value, status: status, important: lag.is_a?(Integer),
           note: URI(@config.ref_rpc).host)
     end
@@ -386,8 +405,8 @@ module EthHealth
 
     def verdict(syncing, age, lag)
       behind = lag.is_a?(Integer) ? lag : 0
-      return SyncState.stalled("head #{Format.duration(age)} old") if age > STALE_BLOCK && !syncing
-      return SyncState.syncing("#{Format.num(behind)} behind") if syncing || behind >= LAG_WARN
+      return SyncState.stalled("head #{Format.duration(age)} old") if age > STALE_BLOCK && !@catching_up
+      return SyncState.syncing("#{Format.num(behind)} behind") if @catching_up || behind >= LAG_WARN
       return SyncState.syncing("head #{Format.duration(age)} old") if age > FRESH_BLOCK
       SyncState.synced
     end
@@ -450,6 +469,9 @@ module EthHealth
     MIN_PEERS = 20
     SLOT_SECONDS = 12
     GENESIS = 1_606_824_023 # mainnet beacon genesis time
+    LOG_WINDOW = 900 # seconds of journal searched for the Forward Sync line
+
+    ForwardSync = Data.define(:slot, :distance, :eta, :age) # age: seconds since it was logged
 
     def initialize(config, http)
       @config = config
@@ -478,6 +500,10 @@ module EthHealth
       head     = s['head_slot'].to_i
       distance = s['sync_distance'].to_i
       wall     = (Time.now.to_i - GENESIS) / SLOT_SECONDS
+      # During the post-restart forward sync the API reports head_slot 0 (so a
+      # "distance" of every slot since genesis); the journal has the real figure.
+      forward  = forward_sync if s['is_syncing'] && head.zero?
+      return add_forward_sync(forward, wall) if forward
 
       add('is_syncing', s['is_syncing'], status: s['is_syncing'] ? Status::WARN : Status::OK)
       add('head slot', Format.num(head), important: true, note: "wall-clock slot #{Format.num(wall)}")
@@ -491,6 +517,30 @@ module EthHealth
         elsif s['is_optimistic'] then SyncState.syncing('optimistic')
         else SyncState.synced
         end
+    end
+
+    def add_forward_sync(forward, wall)
+      add('is_syncing', 'true (forward sync after restart)', status: Status::WARN)
+      add('head slot', Format.num(forward.slot), important: true,
+          note: "wall-clock slot #{Format.num(wall)}  (from journal; API reports 0 until done)")
+      add('sync distance', "#{Format.num(wall - forward.slot)} slots", status: Status::WARN, important: true,
+          note: "#{forward.distance} of chain time, eta #{forward.eta}#{forward_age_note(forward)}")
+      @section.sync = SyncState.syncing("#{forward.distance} behind")
+    end
+
+    # Caplin stops logging the line once it hands over to block execution, so say how old it is.
+    def forward_age_note(forward) = forward.age ? "  (logged #{Format.duration(forward.age)} ago)" : ''
+
+    # Latest "[Caplin] Forward Sync … progress=<slot> distance-from-chain-tip=… estimated-time-remaining=…"
+    # line of the current service run, or nil (journal unreadable / none logged).
+    def forward_sync
+      _active, _uptime, started = System.service(@config.erigon_unit)
+      text = System.journal(@config.erigon_unit, since: [Time.now - LOG_WINDOW, started].compact.max) or return nil
+      line = text.lines.reverse.find { _1.include?('Forward Sync') && _1.include?('progress=') } or return nil
+      ForwardSync.new(slot: line[/progress=(\d+)/, 1].to_i,
+                      distance: line[/distance-from-chain-tip=(\S+)/, 1] || '?',
+                      eta: line[/estimated-time-remaining=(\S+)/, 1] || '?',
+                      age: (Time.now - Time.parse(line[0, 15]) rescue nil))
     end
 
     def add_peers
